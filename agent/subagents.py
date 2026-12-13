@@ -33,10 +33,10 @@ class SubagentManager:
         parent_depth: int,
     ) -> None:
         self._run_fn = run_fn
-        self._client = client
+        self.client = client
         self._config = config
         self._registry = registry
-        self._hooks = hooks
+        self.hooks = hooks
         self._parent_depth = parent_depth
         self._lock = threading.Lock()
         self._children: dict[str, Future[str]] = {}
@@ -60,15 +60,16 @@ class SubagentManager:
 
         # Run the same loop with a fresh memory store and plan.
         config = replace(self._config, model=model or self._config.model, memory_path=None)
+        client = self.client  # Keep the provider this child started with.
 
         def run_child() -> None:
             try:
                 answer = self._run_fn(
                     prompt,
                     config=config,
-                    client=self._client,
+                    client=client,
                     registry=self._registry,
-                    hooks=self._hooks,
+                    hooks=self.hooks,
                     depth=self._parent_depth + 1,
                     name=child_name,
                 )

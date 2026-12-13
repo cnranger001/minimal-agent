@@ -1,4 +1,4 @@
-"""Translate between agent turns and the Chat Completions API."""
+"""Shared streaming helpers, the model interface and the Chat Completions client."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from typing import Any, Protocol, runtime_checkable
 from agent.types import AssistantTurn, Message, StreamDelta, ToolCall, ToolSpec
 
 DeltaCallback = Callable[[StreamDelta], None]
+
+
+def open_stream(request: urllib.request.Request, timeout: float):
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 @runtime_checkable

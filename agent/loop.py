@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from agent.artifacts import TOOLS
 from agent.client import ModelClient
 from agent.config import AgentConfig
 from agent.hooks import HookList
 from agent.memory import MemoryStore
+from agent.memory_manager import MemoryManager
 from agent.planning import TodoList
 from agent.prompt import build_system_prompt
 from agent.subagents import SUBAGENT_TOOL_NAMES, SubagentManager
@@ -22,6 +24,7 @@ def run(
     hooks: HookList | None = None,
     history: list[Message] | None = None,
     memory: MemoryStore | None = None,
+    defer_memory: bool = False,
     todos: TodoList | None = None,
     subagents: SubagentManager | None = None,
     depth: int = 0,
@@ -37,6 +40,9 @@ def run(
 
     hooks = hooks or HookList()
     memory = memory or MemoryStore(path=config.memory_path)
+    if memory.path is not None:
+        memory.proposals.clear()
+        memory.prepare(goal)
     todos = todos or TodoList()
     subagents = subagents or SubagentManager(
         run_fn=run,
@@ -49,7 +55,7 @@ def run(
 
     # Only the parent can ask the user to approve changes to shared rules.
     if depth > 0:
-        registry = registry.without("instructions_write")
+        registry = registry.without("instructions_write", *TOOLS)
     if depth >= config.max_subagent_depth:
         registry = registry.without(*SUBAGENT_TOOL_NAMES)
 
@@ -89,6 +95,7 @@ def run(
         )
         # Run in order so a single turn can start a child and then wait for it.
         for call in turn.tool_calls:
+            hooks.before_tool(call=call, depth=depth, name=name)
             result = registry.call(ctx, call.name, call.arguments)
             hooks.after_tool(call=call, result=result, depth=depth, name=name)
             messages.append(
@@ -104,4 +111,10 @@ def run(
 
     messages.append(Message(role="assistant", content=answer))
     hooks.on_agent_end(answer=answer, depth=depth, name=name)
+    # ChatSession combines proposals with the extractor after cancellation checks.
+    # A standalone run has no background worker, so finish its proposals here.
+    completed = answer.strip() and not answer.startswith("Turn cap reached")
+    if not defer_memory and not depth and memory.proposals and completed:
+        MemoryManager.review(memory.path, goal, memory.proposals, None, memory.trace)
+        memory.refresh()
     return answer

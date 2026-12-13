@@ -28,6 +28,8 @@ class Hook(Protocol):
 
     def after_turn(self, *, turn: AssistantTurn, turn_index: int, depth: int, name: str) -> None: ...
 
+    def before_tool(self, *, call: ToolCall, depth: int, name: str) -> None: ...
+
     def after_tool(self, *, call: ToolCall, result: str, depth: int, name: str) -> None: ...
 
     def on_delta(self, delta: StreamDelta, *, depth: int, name: str) -> None: ...
@@ -60,6 +62,10 @@ class HookList:
         for hook in self._hooks:
             _call(hook, "after_turn", **kwargs)
 
+    def before_tool(self, **kwargs: Any) -> None:
+        for hook in self._hooks:
+            _call(hook, "before_tool", **kwargs)
+
     def after_tool(self, **kwargs: Any) -> None:
         for hook in self._hooks:
             _call(hook, "after_tool", **kwargs)
@@ -84,6 +90,13 @@ class ChatHook:
         if depth == 0:
             self.streamed = False
             print("Agent> ", end="", flush=True)
+
+    def after_tool(self, *, call: ToolCall, result: str, depth: int, **kwargs: Any) -> None:
+        if depth == 0 and call.name == "export_file" and getattr(result, "artifact", None):
+            import json
+            location = json.loads(result).get("location")
+            if location:
+                print(location, flush=True)
 
     def on_delta(self, delta: StreamDelta, *, depth: int, **kwargs: Any) -> None:
         if depth == 0 and delta.text:

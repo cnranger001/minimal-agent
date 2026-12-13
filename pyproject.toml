@@ -15,3 +15,6 @@ minimal-agent-acp = "agent.acp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["agent*"]
+
+[tool.setuptools.package-data]
+agent = ["skills/*/SKILL.md"]

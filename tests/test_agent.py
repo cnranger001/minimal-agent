@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 import threading
 from collections.abc import Sequence
@@ -16,22 +17,31 @@ from contextlib import chdir, contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 # Make the package importable without installation.
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agent.__main__ import main  # noqa: E402
+from agent.__main__ import main as cli_main  # noqa: E402
 from agent.builtins import _safe_eval  # noqa: E402
 from tests.scripted_client import ScriptedClient  # noqa: E402
-from agent.config import AgentConfig  # noqa: E402
+from agent.config import GEMINI_CARBON, GEMMA_4, GEMMA_BASE_URL, AgentConfig  # noqa: E402
+from agent.deepseek import _read_turn  # noqa: E402
+from agent.gemini import GeminiClient  # noqa: E402
+from agent.metrics import measure, summarize  # noqa: E402
 from agent.factory import build_default_registry  # noqa: E402
 from agent.hooks import HookList  # noqa: E402
 from agent.loop import run  # noqa: E402
 from agent.memory import MemoryStore  # noqa: E402
 from agent.types import AssistantTurn, Message, StreamDelta, ToolCall, ToolSpec  # noqa: E402
+
+
+def main(args):
+    # These fixtures script chat calls only. Automatic review has its own tests.
+    return cli_main([*args, "--memory-model", "manual"])
 
 
 def _config(*, memory_path=None, project_instructions="", **kwargs) -> AgentConfig:
@@ -384,12 +394,12 @@ def test_chat_keeps_history_and_memory_between_prompts() -> None:
         AssistantTurn(content="Saved."),
         AssistantTurn(content="Your city is Shanghai."),
     ])
-    prompts = io.StringIO("\nRemember Shanghai.\nWhich city?\n/exit\n")
+    prompts = io.StringIO("\nRemember my city is Shanghai.\nWhich city?\n/exit\n")
     output = io.StringIO()
     with (
         _temporary_project(),
         patch("sys.stdin", prompts),
-        patch("agent.__main__.DeepSeekClient", return_value=client),
+        patch("agent.__main__.build_model_client", return_value=client),
         redirect_stdout(output),
     ):
         assert main(["--model", "demo"]) == 0
@@ -400,8 +410,8 @@ def test_chat_keeps_history_and_memory_between_prompts() -> None:
     assert {tool.name for tool in follow_up["tools"]} == build_default_registry().names()
     messages = follow_up["messages"]
     assert [m.role for m in messages] == ["system", "user", "assistant", "tool", "assistant", "user"]
-    assert "## city\nShanghai" in messages[0].content
-    assert messages[1].content == "Remember Shanghai."
+    assert "- city" in messages[0].content and "Shanghai" not in messages[0].content
+    assert messages[1].content == "Remember my city is Shanghai."
     assert messages[2].tool_calls == [note] and messages[3].tool_call_id == "m1"
     assert messages[4].content == "Saved."
     assert messages[5].content == "Which city?"
@@ -416,7 +426,7 @@ def test_chat_exits_without_sending_a_prompt() -> None:
         with (
             _temporary_project(),
             patch("builtins.input", side_effect=[stop]),
-            patch("agent.__main__.DeepSeekClient", return_value=client),
+            patch("agent.__main__.build_model_client", return_value=client),
             redirect_stdout(io.StringIO()),
         ):
             assert main([]) == 0
@@ -475,7 +485,9 @@ def test_markdown_memory_preserves_handwritten_sections() -> None:
             file.write("\n## Cities\n- 上海\n- London\n")
         store.write("Owner", "Frank")
         saved = path.read_text(encoding="utf-8")
-        assert saved == f"{intro}\n\n## Owner\nFrank\n\n## Cities\n- 上海\n- London\n"
+        assert saved.startswith(f"{intro}\n\n## Owner\n[Open topic](memory/owner-")
+        assert saved.endswith("## Cities\n- 上海\n- London\n")
+        assert [v.value for v in store.versions("Owner")] == ["Ada", "Frank"]
         assert MemoryStore().read("Cities")[0].value == "- 上海\n- London"
 
 
@@ -495,7 +507,7 @@ def test_project_rules_require_approval_and_persist_separately() -> None:
     with (
         _temporary_project(),
         patch("sys.stdin", prompts),
-        patch("agent.__main__.DeepSeekClient", side_effect=[writer, editor]),
+        patch("agent.__main__.build_model_client", side_effect=[writer, editor]),
         redirect_stdout(output),
     ):
         assert main([]) == 0
@@ -516,23 +528,26 @@ def test_cli_memory_is_available_on_the_next_run() -> None:
         ]),
         AssistantTurn(content="Saved."),
     ])
-    reader = ScriptedClient([AssistantTurn(content="Your number is 42.")])
+    reader = ScriptedClient([AssistantTurn(tool_calls=[ToolCall("read", "memory_read", {"key": "number"})]),
+                             AssistantTurn(content="Your number is 42.")])
 
     with (
         _temporary_project(),
         patch("sys.stdin", io.StringIO("Remember my number is 42.\n/exit\nWhat is my number?\n/exit\n")),
-        patch("agent.__main__.DeepSeekClient", side_effect=[writer, reader]),
+        patch("agent.__main__.build_model_client", side_effect=[writer, reader]),
         redirect_stdout(io.StringIO()),
     ):
         Path("AGENTS.override.md").write_text("Developer instructions for this project.", encoding="utf-8")
         assert main([]) == 0
         assert "Developer instructions" not in writer.calls[0]["messages"][0].content
         assert not Path("AGENTS.md").exists()
-        assert Path("MEMORY.md").read_text(encoding="utf-8") == "# Memory\n\n## number\n42\n"
+        assert "[Open topic](memory/number-" in Path("MEMORY.md").read_text(encoding="utf-8")
+        assert MemoryStore().read("number")[0].value == "42"
         assert main([]) == 0
 
     messages = reader.calls[0]["messages"]
-    assert "## number\n42" in messages[0].content
+    assert "- number" in messages[0].content and "42" not in messages[0].content
+    assert reader.calls[1]["messages"][-1].content == "number: 42"
     assert [m.role for m in messages] == ["system", "user"]
 
 
@@ -587,43 +602,267 @@ class MessagesStream(io.BytesIO):
         super().__init__("".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
 
 
-def test_deepseek_web_search_stays_on_the_server() -> None:
-    link = "https://docs.python.org/3/tutorial/"
-    reply = MessagesStream(
-        ({"type": "text"}, [{"type": "text_delta", "text": "Searching."}]),
-        (
-            {"type": "server_tool_use", "name": "web_search", "id": "s1", "input": {}},
-            [{"type": "input_json_delta", "partial_json": '{"query":"Python tutorial"}'}],
-        ),
-        ({"type": "web_search_tool_result", "tool_use_id": "s1", "content": [{"url": link}]}, []),
-        ({"type": "text"}, [{"type": "text_delta", "text": link}]),
+def test_metrics_merge_stream_snapshots_and_keep_reasoning_private() -> None:
+    counts = {"input_tokens": 17, "cache_read_input_tokens": 25, "cache_creation_input_tokens": 3}
+    events = [
+        {"type": "message_start", "message": {"usage": {**counts, "output_tokens": 0}}},
+        {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "private"}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello"}},
+        {"type": "message_delta", "usage": {**counts, "output_tokens": 10},
+         "timings": {"prompt_n": 20, "prompt_ms": 100, "prompt_per_second": 200,
+                     "predicted_n": 10, "predicted_ms": 400, "predicted_per_second": 22.5}},
+    ]
+    stream = [f"data: {json.dumps(e)}".encode() for e in events]
+    deltas = []
+    turn = _read_turn(stream, deltas.append, 0, count_reasoning=lambda text: len(text))
+    assert turn.content == "Hello" and "private" not in repr((turn, deltas))
+    stats = summarize([turn.metrics])
+    assert stats["prefillTokens"] == 20 and stats["cachedTokens"] == 25
+    assert stats["inputTokens"] == 45 and stats["totalTokens"] == 55
+    assert stats["reasoningTokens"] == 7 and stats["estimatedReasoning"]
+    assert stats["decodeRate"] == 22.5 and not stats["estimatedDecode"]
+
+
+def test_metrics_use_weighted_rates_and_distinguish_unknown_from_zero() -> None:
+    one = measure({"input_tokens": 10, "output_tokens": 3, "reasoning_tokens": 0},
+                  {}, started=1, first=1.25, last=1.5)
+    two = measure({"input_tokens": 90, "output_tokens": 9, "cache_read_input_tokens": 5,
+                   "output_tokens_details": {"reasoning_tokens": 4}},
+                  {}, started=2, first=2.75, last=3)
+    stats = summarize([one, two])
+    assert stats["loops"] == 2 and stats["totalTokens"] == 117
+    assert stats["prefillRate"] == 100 and stats["decodeRate"] == 24
+    assert stats["estimatedPrefill"] and stats["estimatedDecode"]
+    assert stats["reasoningTokens"] == 4 and stats["cachedTokens"] is None
+    single = measure({"output_tokens": 2}, {}, started=0, first=1, last=1)
+    assert single.decode_ms is None and single.decode_rate is None
+    assert single.total_tokens is None and single.reasoning_tokens is None
+    assert summarize([one, single])["decodeRate"] is None
+
+
+def _gemini_stream(*events):
+    return io.BytesIO("".join(f"data: {json.dumps(event)}\n\n" for event in events).encode())
+
+
+def test_gemini_uses_windows_user_key_when_launcher_has_no_copy() -> None:
+    registry = MagicMock()
+    registry.QueryValueEx.return_value = ("saved-key", 1)
+    with (
+        patch.dict("os.environ", {"OPENAI_API_KEY": "tencent-only"}, clear=True),
+        patch.dict(sys.modules, {"winreg": registry}),
+        patch("agent.config.os.name", "nt"),
+    ):
+        config = _config(provider="gemini")
+        assert config.api_key == "saved-key" and config.tokenhub_api_key == "tencent-only"
+        registry.OpenKey.assert_called_once_with(registry.HKEY_CURRENT_USER, "Environment")
+        assert registry.QueryValueEx.call_args.args[1] == "GEMINI_API_KEY"
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "explicit-key"}):
+            config.select_model(GEMINI_CARBON)
+            assert config.api_key == "explicit-key" and registry.OpenKey.call_count == 1
+        registry.QueryValueEx.side_effect = FileNotFoundError
+        config.select_model(GEMINI_CARBON)
+        assert config.api_key == "" and config.tokenhub_api_key == "tencent-only"
+
+
+def test_gemini_cli_streams_text_and_returns_signed_tool_calls() -> None:
+    first = {"functionCall": {"name": "calc", "args": {"expression": "6*7"}, "id": "abc"},
+             "thoughtSignature": "opaque-signature"}
+    second = {"functionCall": {"name": "get_time", "args": {"timezone": "UTC"}}}
+    calls = _gemini_stream({"candidates": [{"content": {"parts": [first, second]}}]})
+    reply = _gemini_stream(
+        {"candidates": [{"content": {"parts": [{"text": "Answer "}]}}]},
+        {"candidates": [{"content": {"parts": [{"text": "42"}]}}]},
     )
-    output = io.StringIO()
+    env = {"GEMINI_API_KEY": "google-only", "OPENAI_API_KEY": "tencent-only",
+           "OPENAI_BASE_URL": "https://cloud.invalid/v1", "OPENAI_MODEL": "other"}
     with (
         _temporary_project(),
-        patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True),
-        patch("sys.stdin", io.StringIO("Find the Python tutorial.\n/exit\n")),
-        patch("urllib.request.urlopen", return_value=reply) as send,
-        redirect_stdout(output),
+        patch.dict("os.environ", env, clear=True),
+        patch("sys.stdin", io.StringIO("Multiply and check the time.\n/exit\n")),
+        patch("urllib.request.urlopen", side_effect=[calls, reply]) as send,
+        redirect_stdout(io.StringIO()) as output,
     ):
-        assert main([]) == 0
-
-    send.assert_called_once()
-    request = send.call_args.args[0]
-    assert request.full_url == "https://tokenhub.tencentmaas.com/v1/messages"
-    assert request.get_header("X-api-key") == "test-key"
+        assert main(["--provider", "gemini"]) == 0
+    assert "Answer 42" in output.getvalue() and "opaque-signature" not in output.getvalue()
+    assert send.call_count == 2
+    for request_call in send.call_args_list:
+        request = request_call.args[0]
+        assert request.full_url == (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+        )
+        assert request.get_header("X-goog-api-key") == "google-only"
+        assert request.get_header("X-api-key") is None and request.get_header("Authorization") is None
+        assert b"google-only" not in request.data and b"tencent-only" not in request.data
     body = json.loads(request.data)
-    assert body["model"] == "deepseek/deepseek-flash"
-    assert body["stream"] is True
-    assert body["messages"] == [{"role": "user", "content": "Find the Python tutorial."}]
-    assert "system" in body
-    builtins = [tool for tool in body["tools"] if "type" in tool]
-    assert builtins == [{"type": "web_search_20250305", "name": "web_search", "max_uses": 10}]
-    local = {tool["name"] for tool in body["tools"] if "input_schema" in tool}
-    assert local == build_default_registry().names()
-    assert "web_search" not in local
-    assert output.getvalue().count("[web_search]") == 1
-    assert output.getvalue().count(link) == 1
+    assert "helpful agent" in body["systemInstruction"]["parts"][0]["text"]
+    tools = body["tools"][0]["functionDeclarations"]
+    assert {t["name"] for t in tools} == build_default_registry().names()
+    assert all("parametersJsonSchema" in t for t in tools)
+    prompt, assistant, results = body["contents"]
+    assert prompt == {"role": "user", "parts": [{"text": "Multiply and check the time."}]}
+    assert assistant["role"] == "model" and assistant["parts"][0] == first
+    calc, time = results["parts"]
+    assert calc["functionResponse"] == {"id": "abc", "name": "calc", "response": {"output": "42"}}
+    assert time["functionResponse"]["id"] == assistant["parts"][1]["functionCall"]["id"]
+    assert time["functionResponse"]["response"]["output"].endswith(" (UTC)")
+
+
+def test_gemini_metrics_and_private_thoughts() -> None:
+    stream = _gemini_stream(
+        {"candidates": [{"content": {"parts": [{"thought": True, "text": "private"}, {"text": "Hi"}]}}],
+         "usageMetadata": {"promptTokenCount": 90, "cachedContentTokenCount": 20, "candidatesTokenCount": 1}},
+        {"candidates": [{"content": {"parts": [{"text": "!"}]}}]},
+        {"usageMetadata": {"candidatesTokenCount": 2, "thoughtsTokenCount": 5, "totalTokenCount": 97}},
+    )
+    client = GeminiClient(base_url="https://example.invalid", default_model=GEMINI_CARBON,
+                          api_key="fake", stream=lambda *_: stream)
+    deltas = []
+    turn = client.complete([Message("user", "hello")], [], on_delta=deltas.append)
+    assert turn.content == "Hi!" and [d.text for d in deltas] == ["Hi", "!"]
+    m = turn.metrics
+    assert (m.prefill_tokens, m.input_tokens, m.cached_tokens) == (70, 90, 20)
+    assert (m.output_tokens, m.decode_tokens, m.reasoning_tokens, m.total_tokens) == (7, 7, 5, 97)
+
+
+def test_gemma_search_uses_curl_once_for_overlapping_stream_blocks() -> None:
+    query = "上海 & Python #1"
+    events = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+        {"type": "content_block_start", "index": 1,
+         "content_block": {"type": "tool_use", "name": "web_search_bing", "id": "s1"}},
+        {"type": "content_block_delta", "index": 1,
+         "delta": {"type": "input_json_delta", "partial_json": json.dumps({"query": query})}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_stop", "index": 1},
+    ]
+    search = io.BytesIO("".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
+    answer = MessagesStream(({"type": "text"}, [{"type": "text_delta", "text": "See https://python.org/"}]))
+    rss = b"""<rss><channel><item><title>Python</title><link>https://python.org/</link>
+              <description>Code &amp; docs</description></item></channel></rss>"""
+    with (
+        _temporary_project(),
+        patch.dict("os.environ", {"OPENAI_API_KEY": "cloud-only", "OPENAI_BASE_URL": "https://cloud.invalid/v1",
+                                 "OPENAI_MODEL": "cloud-default"}, clear=True),
+        patch("sys.stdin", io.StringIO("Search the web.\n/exit\n")),
+        patch("agent.web_search.subprocess.run") as curl,
+        patch("urllib.request.urlopen", side_effect=[search, answer]) as send,
+        redirect_stdout(io.StringIO()),
+    ):
+        curl.return_value = subprocess.CompletedProcess(["curl"], 0, rss, b"200")
+        assert main(["--provider", "gemma"]) == 0
+
+    curl.assert_called_once()
+    command = curl.call_args.args[0]
+    assert command[0] == "curl" and not curl.call_args.kwargs.get("shell")
+    url = urlsplit(command[-1])
+    assert (url.scheme, url.netloc, url.path) == ("https", "www.bing.com", "/search")
+    assert parse_qs(url.query) == {"format": ["rss"], "q": [query]}
+    assert send.call_count == 2
+    request = send.call_args.args[0]
+    assert request.full_url == GEMMA_BASE_URL + "/messages"
+    assert request.get_header("X-api-key") is None
+    body = json.loads(request.data)
+    assert body["model"] == GEMMA_4
+    tool, = [t for t in body["tools"] if t["name"] == "web_search_bing"]
+    assert tool["input_schema"]["required"] == ["query"] and "type" not in tool
+    result, = body["messages"][-1]["content"]
+    assert result["tool_use_id"] == "s1" and "https://python.org/" in result["content"]
+    assert "[Python](https://python.org/)\nCode & docs" in result["content"]
+
+
+def test_bing_failures_are_specific_and_do_not_call_a_paid_tool() -> None:
+    def response(xml, status=b"200", code=0):
+        return subprocess.CompletedProcess(["curl"], code, xml, status)
+
+    cases = [
+        (FileNotFoundError(), "start curl"),
+        (subprocess.TimeoutExpired("curl", 22), "timed out"),
+        (response(b"", b"000", 28), "timed out"),
+        (response(b"", b"private", 6), "curl error 6"),
+        (response(b"private", b"429", 22), "HTTP 429"),
+        (response(b"<broken"), "invalid XML"),
+        (response(b"<html>private</html>"), "RSS feed"),
+        (response(b"<rss><channel/></rss>"), "no results"),
+    ]
+    for outcome, expected in cases:
+        client = ScriptedClient([
+            AssistantTurn(tool_calls=[ToolCall("s1", "web_search_bing", {"query": "Shanghai"})]),
+            AssistantTurn(content="Done"),
+        ])
+        with (
+            _temporary_project(),
+            patch("agent.web_search.subprocess.run", side_effect=[outcome]) as curl,
+            patch("urllib.request.urlopen") as cloud,
+        ):
+            _run(client)
+        cloud.assert_not_called()
+        command = curl.call_args.args[0]
+        assert "--fail" in command
+        assert command[command.index("--retry") + 1] == "1"
+        result = client.calls[-1]["messages"][-1].content
+        assert expected in result and "private" not in result
+        assert "Tell the user" not in result
+
+
+def test_model_can_choose_another_search_after_bing_times_out() -> None:
+    query = {"query": "Shanghai weather"}
+    client = ScriptedClient([
+        AssistantTurn(tool_calls=[ToolCall("b1", "web_search_bing", query)]),
+        AssistantTurn(tool_calls=[ToolCall("d1", "web_search_deepseek", query)]),
+        AssistantTurn(content="See the local report."),
+    ])
+    source = {"title": "Shanghai", "url": "https://example.org/weather", "snippet": "Local report"}
+    reply = {"content": [{"type": "web_search_tool_result", "content": [source]}]}
+    with (
+        _temporary_project(),
+        patch("agent.web_search.subprocess.run", side_effect=subprocess.TimeoutExpired("curl", 22)),
+        patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())) as cloud,
+    ):
+        _run(client, config=_config(provider="gemma", tokenhub_api_key="test-key"))
+    assert "timed out" in client.calls[1]["messages"][-1].content
+    assert "[Shanghai](https://example.org/weather)" in client.calls[2]["messages"][-1].content
+    cloud.assert_called_once()
+
+
+def test_both_chats_can_choose_deepseek_search() -> None:
+    link = "https://docs.python.org/3/tutorial/"
+    server = "https://tokenhub.tencentmaas.com/v1/messages"
+    for provider in ("gemma", "deepseek"):
+        call = MessagesStream(({
+            "type": "tool_use", "name": "web_search_deepseek", "id": "t1",
+            "input": {"query": "Python tutorial"},
+        }, []))
+        result = io.BytesIO(json.dumps({"content": [
+            {"type": "web_search_tool_result", "content": [
+                {"title": "Python", "url": link, "snippet": "Learn Python", "encrypted_content": "hidden"},
+            ]},
+            {"type": "text", "text": "Unverified answer"},
+        ]}).encode())
+        reply = MessagesStream(({"type": "text"}, [{"type": "text_delta", "text": link}]))
+        with (
+            _temporary_project(),
+            patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True),
+            patch("sys.stdin", io.StringIO("Find the tutorial. Private context stays here.\n/exit\n")),
+            patch("urllib.request.urlopen", side_effect=[call, result, reply]) as send,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            assert main(["--provider", provider]) == 0
+
+        first, search, followup = [call.args[0] for call in send.call_args_list]
+        assert first.full_url == followup.full_url == (GEMMA_BASE_URL + "/messages" if provider == "gemma" else server)
+        assert first.get_header("X-api-key") == (None if provider == "gemma" else "test-key")
+        tools = json.loads(first.data)["tools"]
+        assert {tool["name"] for tool in tools} == build_default_registry().names()
+        assert all("input_schema" in tool and "type" not in tool for tool in tools)
+        assert search.full_url == server and search.get_header("X-api-key") == "test-key"
+        body = json.loads(search.data)
+        assert body["messages"] == [{"role": "user", "content": "Python tutorial"}]
+        assert b"Private context" not in search.data
+        assert body["tools"] == [{"type": "web_search_20250305", "name": "web_search", "max_uses": 10}]
+        result, = json.loads(followup.data)["messages"][-1]["content"]
+        assert result["tool_use_id"] == "t1" and link in result["content"]
+        assert "hidden" not in result["content"] and "Unverified answer" not in result["content"]
+        assert output.getvalue().count("[web_search_deepseek]") == 1
 
 
 def test_deepseek_local_tool_results_share_one_user_message() -> None:
@@ -655,7 +894,7 @@ def test_deepseek_local_tool_results_share_one_user_message() -> None:
     assert results["role"] == "user"
     assert results["content"] == [
         {"type": "tool_result", "tool_use_id": "c1", "content": "42"},
-        {"type": "tool_result", "tool_use_id": "m1", "content": ""},
+        {"type": "tool_result", "tool_use_id": "m1", "content": "No saved topics."},
     ]
 
 

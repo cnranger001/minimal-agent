@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 *.egg-info/
 /MEMORY.md
+/memory/
 /AGENTS.md
 /AGENTS.override.md
 /Sample_to_Learn_dont_check_in_dont_change/

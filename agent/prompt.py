@@ -7,6 +7,9 @@ because tools may have changed both stores since the last call.
 
 from __future__ import annotations
 
+from datetime import date
+
+from agent.artifacts import GUIDE
 from agent.config import AgentConfig
 from agent.memory import MemoryStore
 from agent.planning import TodoList
@@ -23,7 +26,10 @@ def build_system_prompt(
     parts = [
         config.system_prompt.strip(),
         f"\n## Agent\n- name: {name}\n- depth: {depth}",
+        f"- local date: {date.today().isoformat()}",
     ]
+    if depth == 0:
+        parts.append(GUIDE)
     if depth >= config.max_subagent_depth:
         # Children should not try to delegate; the tools are also removed,
         # but spelling it out in the prompt avoids wasted tool calls.
@@ -32,7 +38,7 @@ def build_system_prompt(
         )
     if config.project_instructions:
         parts.append("\n## Project instructions (AGENTS.md)\n" + config.project_instructions)
-    memory_block = memory.as_prompt_block()
+    memory_block = memory.index if memory.path is not None else memory.as_prompt_block()
     if memory_block:
         parts.append("\n" + memory_block)
     plan_block = todos.as_prompt_block()

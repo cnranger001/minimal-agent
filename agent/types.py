@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from agent.metrics import TurnMetrics
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -25,6 +26,8 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    # Gemini requires an opaque signature on the corresponding function call.
+    signature: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -64,6 +67,7 @@ class AssistantTurn:
 
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    metrics: TurnMetrics = field(default_factory=TurnMetrics)
 
 
 @dataclass
