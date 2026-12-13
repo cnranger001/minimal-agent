@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Agent",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent",
+      "args": [
+        "--provider",
+        "deepseek"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true,
+      "env": {
+        "OPENAI_API_KEY": "${env:OPENAI_API_KEY}",
+        "OPENAI_BASE_URL": "https://tokenhub.tencentmaas.com/v1",
+        "OPENAI_MODEL": "deepseek/deepseek-flash"
+      }
+    },
+    {
+      "name": "Agent: tests",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests/test_agent.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

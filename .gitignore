@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+/MEMORY.md
+/AGENTS.md
+/AGENTS.override.md
+/Sample_to_Learn_dont_check_in_dont_change/
+.env
+.env.*
+!.env.example
+*.log
+~$*
+.vscode/*
+!.vscode/launch.json
